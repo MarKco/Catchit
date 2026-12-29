@@ -48,6 +48,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import javax.inject.Inject
 
 /** One tab: the departures of a [Leg] of a destination, ending at [towards]. */
@@ -103,6 +104,23 @@ private data class LiveState(
     val refreshing: Boolean = false,
 )
 
+/**
+ * What the lists of departures depend on. The clock counts by the minute: it only moves the window they are cut from, while the
+ * countdowns read [BoardUiState.now], which goes on at every tick. A whole day ([day]) does not depend on it at all.
+ */
+private class BoardsKey(
+    val timetable: Timetable,
+    val updates: List<RealtimeUpdate>,
+    val saved: List<BarEntry>,
+    val day: LocalDate?,
+    val minute: Instant?,
+) {
+    fun sameAs(other: BoardsKey) = timetable === other.timetable && updates === other.updates && saved == other.saved &&
+        day == other.day && minute == other.minute
+}
+
+private class Boards(val key: BoardsKey, val destinations: List<DestinationBoard>)
+
 @HiltViewModel
 class BoardViewModel @Inject constructor(
     private val timetables: TimetableRepository,
@@ -115,6 +133,10 @@ class BoardViewModel @Inject constructor(
 ) : ViewModel() {
     private val live = MutableStateFlow(LiveState())
     private val refreshLock = Mutex()
+
+    /** The last lists worked out, for the ticks at which nothing they depend on has changed. */
+    @Volatile
+    private var lastBoards: Boards? = null
 
     /** The instant picked in the calendar, null = now. */
     private val selection = MutableStateFlow<Instant?>(null)
@@ -192,13 +214,8 @@ class BoardViewModel @Inject constructor(
                         null
                     }
                 }
-                val parsed = withContext(Dispatchers.Default) {
-                    val bytes = realtime.fetchTripUpdates()
-                    val updates = TripUpdatesParser.parse(bytes, tt.stopIds)
-                    val tripIds = updates.mapTo(HashSet()) { it.tripId }
-                    updates to TripUpdatesParser.tripStopTimes(bytes, tripIds)
-                }
-                val (updates, stopTimes) = parsed
+                val feed = withContext(Dispatchers.Default) { TripUpdatesParser.parse(realtime.fetchTripUpdates(), tt.stopIds) }
+                val stopTimes = feed.stopTimes
                 val snapshots = positions.await()?.let { bytes ->
                     try {
                         VehiclePositionsParser.parseAll(bytes)
@@ -213,7 +230,7 @@ class BoardViewModel @Inject constructor(
                 // A tram with no line can't be placed on a leg, but the map can still say "something is there".
                 val looseTrams = snapshots.filter { it.isTram && it.routeId.isEmpty() }
                 if (live.value.failed) log.info(LogKind.Live, "Tempo reale di nuovo disponibile")
-                live.value = LiveState(updates, trips, looseTrams, clock.instant(), failed = false)
+                live.value = LiveState(feed.updates, trips, looseTrams, clock.instant(), failed = false)
             }
         } catch (e: CancellationException) {
             // The poll stopped (screen left) mid-fetch: don't leave the pull-to-refresh spinner on.
@@ -234,15 +251,9 @@ class BoardViewModel @Inject constructor(
         val focus = picked?.takeIf { !it.atZone(zone).toLocalDate().isBefore(today) }
         val browsing = focus?.let { Browsing(it.atZone(zone).toLocalDate(), it) }
 
-        val known = tt.destinations.associateBy { it.id }
-        val shown = BarPreferences.resolve(tt.destinations.map { it.id }, saved).filter { it.visible }.mapNotNull { known[it.id] }
-        val destinations = shown.map { d ->
-            val legs = Leg.entries.map { leg ->
-                val departures = if (browsing != null) wholeDay(tt, d.id, leg, browsing.day, zone) else departures(tt, d.id, leg, live, now, zone)
-                LegBoard(leg, towards = if (leg == Leg.Outbound) d.target else d.origin, departures = departures)
-            }
-            DestinationBoard(d.id, d.label, d.origin, d.target, legs)
-        }
+        val key = BoardsKey(tt, live.updates, saved, browsing?.day, if (browsing == null) now.truncatedTo(ChronoUnit.MINUTES) else null)
+        val destinations = lastBoards?.takeIf { it.key.sameAs(key) }?.destinations
+            ?: destinations(tt, live, now, browsing, saved, zone).also { lastBoards = Boards(key, it) }
         return BoardUiState(
             isLoading = false,
             destinations = destinations,
@@ -258,6 +269,20 @@ class BoardViewModel @Inject constructor(
             timetable = tt,
             looseTrams = live.looseTrams,
         )
+    }
+
+    private fun destinations(
+        tt: Timetable, live: LiveState, now: Instant, browsing: Browsing?, saved: List<BarEntry>, zone: ZoneId,
+    ): List<DestinationBoard> {
+        val known = tt.destinations.associateBy { it.id }
+        val shown = BarPreferences.resolve(tt.destinations.map { it.id }, saved).filter { it.visible }.mapNotNull { known[it.id] }
+        return shown.map { d ->
+            val legs = Leg.entries.map { leg ->
+                val departures = if (browsing != null) wholeDay(tt, d.id, leg, browsing.day, zone) else departures(tt, d.id, leg, live, now, zone)
+                LegBoard(leg, towards = if (leg == Leg.Outbound) d.target else d.origin, departures = departures)
+            }
+            DestinationBoard(d.id, d.label, d.origin, d.target, legs)
+        }
     }
 
     /** Timetable of a whole calendar day: live data only describes the next hour or so. */

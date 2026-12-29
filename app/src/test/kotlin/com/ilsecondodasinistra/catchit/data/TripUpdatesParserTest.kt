@@ -11,7 +11,7 @@ class TripUpdatesParserTest {
 
     @Test
     fun readsDepartureTimeDelayAndRoute() {
-        val updates = TripUpdatesParser.parse(sample, setOf("6059", "6060"))
+        val updates = TripUpdatesParser.parse(sample, setOf("6059", "6060")).updates
         val update = updates.firstOrNull { it.tripId == "AUT_ACTV_792_29202" && it.stopId == "6059" }
         assertNotNull(update)
         assertEquals("31H_UM", update!!.routeId)
@@ -22,7 +22,7 @@ class TripUpdatesParserTest {
 
     @Test
     fun keepsOnlyRequestedStops() {
-        val updates = TripUpdatesParser.parse(sample, setOf("6060"))
+        val updates = TripUpdatesParser.parse(sample, setOf("6060")).updates
         assertTrue(updates.isNotEmpty())
         assertTrue(updates.all { it.stopId == "6060" })
     }
@@ -30,13 +30,13 @@ class TripUpdatesParserTest {
     @Test
     fun readsNegativeDelays() {
         // Stop 1009 of the same trip is 26 s early (sign-extended 10-byte varint).
-        val update = TripUpdatesParser.parse(sample, setOf("1009")).first { it.tripId == "AUT_ACTV_792_29202" }
+        val update = TripUpdatesParser.parse(sample, setOf("1009")).updates.first { it.tripId == "AUT_ACTV_792_29202" }
         assertEquals(-26, update.delaySeconds)
     }
 
     @Test(expected = ProtoException::class)
     fun rejectsTruncatedFeed() {
-        TripUpdatesParser.parse(sample.copyOf(sample.size / 2 + 1), setOf("6059"))
+        TripUpdatesParser.parse(sample.copyOf(sample.size / 2 + 1), setOf("6059")).updates
     }
 }
 
@@ -63,19 +63,19 @@ class TerminusUpdatesTest {
 
     @Test
     fun theLastStopOfATripIsAnArrivalNotADeparture() {
-        val updates = TripUpdatesParser.parse(feed("A" to 100L, "B" to 200L, "C" to 300L), setOf("A", "C"))
+        val updates = TripUpdatesParser.parse(feed("A" to 100L, "B" to 200L, "C" to 300L), setOf("A", "C")).updates
         assertEquals(listOf("A"), updates.map { it.stopId })
     }
 
     @Test
     fun aLoopStartingAndEndingAtTheSamePoleKeepsOnlyItsDeparture() {
-        val updates = TripUpdatesParser.parse(feed("A" to 100L, "B" to 200L, "A" to 300L), setOf("A"))
+        val updates = TripUpdatesParser.parse(feed("A" to 100L, "B" to 200L, "A" to 300L), setOf("A")).updates
         assertEquals(listOf(100L), updates.map { it.epochSecond })
     }
 
     @Test
     fun aVehicleAboutToArriveAtItsTerminusHasNothingToBoard() {
-        assertEquals(emptyList<RealtimeUpdate>(), TripUpdatesParser.parse(feed("A" to 100L), setOf("A")))
+        assertEquals(emptyList<RealtimeUpdate>(), TripUpdatesParser.parse(feed("A" to 100L), setOf("A")).updates)
     }
 }
 
@@ -84,16 +84,17 @@ class TripStopTimesTest {
 
     @Test
     fun givesThePredictedTimeAtEveryStopOfTheTrip() {
-        val times = TripUpdatesParser.tripStopTimes(sample, setOf("AUT_ACTV_792_29202")).getValue("AUT_ACTV_792_29202")
+        val times = TripUpdatesParser.parse(sample, setOf("6059")).stopTimes.getValue("AUT_ACTV_792_29202")
         assertEquals(1792609967L, times["6059"]) // the stop we depart from
         assertEquals(1792609907L, times["6057"]) // the one before
         assertTrue(times.size > 20)
     }
 
     @Test
-    fun ignoresTripsThatWereNotAsked() {
-        assertEquals(emptyMap<String, Map<String, Long>>(), TripUpdatesParser.tripStopTimes(sample, emptySet()))
-        assertEquals(setOf("AUT_ACTV_792_29202"), TripUpdatesParser.tripStopTimes(sample, setOf("AUT_ACTV_792_29202", "nope")).keys)
+    fun givesTheTimesOnlyOfTripsWithAnUpdateOfOurs() {
+        val feed = TripUpdatesParser.parse(sample, setOf("6059"))
+        assertEquals(feed.updates.mapTo(HashSet()) { it.tripId }, feed.stopTimes.keys)
+        assertEquals(emptyMap<String, Map<String, Long>>(), TripUpdatesParser.parse(sample, emptySet()).stopTimes)
     }
 }
 

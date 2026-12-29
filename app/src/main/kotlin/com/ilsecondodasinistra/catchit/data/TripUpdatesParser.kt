@@ -16,6 +16,12 @@ data class RealtimeUpdate(
     val tripCanceled: Boolean,
 )
 
+/**
+ * What one reading of the feed gives: the [updates] at the stops asked for, and for each of their trips the predicted time
+ * (epoch seconds) at every stop, not only ours.
+ */
+class TripUpdates(val updates: List<RealtimeUpdate>, val stopTimes: Map<String, Map<String, Long>>)
+
 /** Reads GTFS-Realtime `TripUpdate` entities (field numbers from gtfs-realtime.proto). */
 object TripUpdatesParser {
     private const val TRIP_CANCELED = 3L
@@ -23,53 +29,24 @@ object TripUpdatesParser {
     private const val STOP_NO_DATA = 2L
 
     /** Keeps only updates for [stopIds]: the feed lists every remaining stop of every running trip. */
-    fun parse(bytes: ByteArray, stopIds: Set<String>): List<RealtimeUpdate> {
-        val out = ArrayList<RealtimeUpdate>()
+    fun parse(bytes: ByteArray, stopIds: Set<String>): TripUpdates {
+        val updates = ArrayList<RealtimeUpdate>()
+        val stopTimes = HashMap<String, Map<String, Long>>()
         val feed = ProtoReader(bytes)
         feed.forEachField { field, wire ->
-            if (field == 2 && wire == WIRE_LENGTH) readEntity(feed.readLengthDelimited(), stopIds, out) else feed.skip(wire)
+            if (field == 2 && wire == WIRE_LENGTH) readEntity(feed.readLengthDelimited(), stopIds, updates, stopTimes) else feed.skip(wire)
         }
-        return out
+        return TripUpdates(updates, stopTimes)
     }
 
-    /**
-     * Predicted time at every stop (not only ours) of the given trips: the stops in between and the arrival.
-     * Departure time wins over arrival time, as in [parse].
-     */
-    fun tripStopTimes(bytes: ByteArray, tripIds: Set<String>): Map<String, Map<String, Long>> {
-        if (tripIds.isEmpty()) return emptyMap()
-        val out = HashMap<String, Map<String, Long>>()
-        val feed = ProtoReader(bytes)
-        feed.forEachField { field, wire ->
-            if (field == 2 && wire == WIRE_LENGTH) {
-                val entity = feed.readLengthDelimited()
-                entity.forEachField { f, w ->
-                    if (f == 3 && w == WIRE_LENGTH) readTripStops(entity.readLengthDelimited(), tripIds, out) else entity.skip(w)
-                }
-            } else feed.skip(wire)
-        }
-        return out
-    }
-
-    private fun readTripStops(tu: ProtoReader, tripIds: Set<String>, out: MutableMap<String, Map<String, Long>>) {
-        val trip = Trip()
-        val times = HashMap<String, Long>()
-        tu.forEachField { field, wire ->
-            when {
-                field == 1 && wire == WIRE_LENGTH -> readTrip(tu.readLengthDelimited(), trip)
-                field == 2 && wire == WIRE_LENGTH -> readStopUpdate(tu.readLengthDelimited()).let { st ->
-                    val time = st.time
-                    if (!st.skipped && !st.noData && time != null && st.stopId.isNotEmpty()) times[st.stopId] = time
-                }
-                else -> tu.skip(wire)
-            }
-        }
-        if (trip.id in tripIds && times.isNotEmpty()) out[trip.id] = times
-    }
-
-    private fun readEntity(entity: ProtoReader, stopIds: Set<String>, out: MutableList<RealtimeUpdate>) {
+    private fun readEntity(
+        entity: ProtoReader,
+        stopIds: Set<String>,
+        out: MutableList<RealtimeUpdate>,
+        stopTimes: MutableMap<String, Map<String, Long>>,
+    ) {
         entity.forEachField { field, wire ->
-            if (field == 3 && wire == WIRE_LENGTH) readTripUpdate(entity.readLengthDelimited(), stopIds, out) else entity.skip(wire)
+            if (field == 3 && wire == WIRE_LENGTH) readTripUpdate(entity.readLengthDelimited(), stopIds, out, stopTimes) else entity.skip(wire)
         }
     }
 
@@ -88,15 +65,24 @@ object TripUpdatesParser {
         var noData: Boolean = false,
     )
 
-    private fun readTripUpdate(tu: ProtoReader, stopIds: Set<String>, out: MutableList<RealtimeUpdate>) {
+    private fun readTripUpdate(
+        tu: ProtoReader,
+        stopIds: Set<String>,
+        out: MutableList<RealtimeUpdate>,
+        stopTimes: MutableMap<String, Map<String, Long>>,
+    ) {
         val trip = Trip()
         val stops = ArrayList<IndexedValue<StopUpdate>>(2)
+        val times = HashMap<String, Long>()
+        val before = out.size
         var count = 0
         tu.forEachField { field, wire ->
             when {
                 field == 1 && wire == WIRE_LENGTH -> readTrip(tu.readLengthDelimited(), trip)
                 field == 2 && wire == WIRE_LENGTH -> {
                     val stop = readStopUpdate(tu.readLengthDelimited())
+                    val time = stop.time
+                    if (!stop.skipped && !stop.noData && time != null && stop.stopId.isNotEmpty()) times[stop.stopId] = time
                     if (stop.stopId in stopIds) stops += IndexedValue(count, stop)
                     count++
                 }
@@ -111,6 +97,7 @@ object TripUpdatesParser {
             if (stop.time == null && !trip.canceled) continue
             out += RealtimeUpdate(trip.id, trip.routeId, trip.direction, stop.stopId, stop.time, stop.delay, trip.canceled)
         }
+        if (out.size > before && times.isNotEmpty()) stopTimes[trip.id] = times
     }
 
     private fun readTrip(r: ProtoReader, trip: Trip) {
