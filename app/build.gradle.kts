@@ -9,7 +9,7 @@ plugins {
 
 android {
     namespace = "com.ilsecondodasinistra.catchit"
-    compileSdk = 37
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
 
     defaultConfig {
         applicationId = "com.ilsecondodasinistra.catchit"
@@ -84,6 +84,8 @@ dependencies {
     implementation(libs.androidx.hilt.lifecycle.viewmodel.compose)
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
+    // Hilt 2.61 ships a metadata reader for Kotlin up to 2.4; drop this once Hilt supports the Kotlin version in use
+    ksp(libs.kotlin.metadata.jvm)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.androidx.work.runtime)
